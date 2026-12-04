@@ -1,0 +1,13 @@
+[project]
+name = "llmops-harness"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "langfuse>=5.3.0",
+    "openai>=3.63.0",
+    "pandas>=3.1.2",
+    "python-dotenv>=1.2.4",
+    "streamlit>=1.68.0",
+]
