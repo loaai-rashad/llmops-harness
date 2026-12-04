@@ -3,10 +3,10 @@ Web UI for the harness (Streamlit).
 
 Run locally:  uv run streamlit run ui.py      -> opens http://localhost:8501
 
-Tabs:
-  💬 Chat         - talk to any model; every message is traced in Langfuse
-  🧪 Run harness  - run the 12-question dataset on a model and grade it live
-  📊 Compare runs - all past runs and their average scores
+Sections:
+  Chat          - talk to any model; every message is traced in Langfuse
+  Run harness   - run the dataset on a model and grade it
+  Compare runs  - all past runs and their average scores
 """
 import datetime as dt
 import os
@@ -27,7 +27,7 @@ EXPERIMENT_NAME = "qa-harness"
 MODELS = ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b", "allam-2-7b"]
 LANGFUSE_HOST = os.getenv("LANGFUSE_HOST", "https://cloud.langfuse.com")
 
-st.set_page_config(page_title="LLM Eval Harness", page_icon="🧪", layout="wide")
+st.set_page_config(page_title="LLM Evaluation Harness", layout="wide")
 langfuse = get_client()
 
 
@@ -55,94 +55,108 @@ def project_url() -> str:
     return f"{LANGFUSE_HOST}/project/{project_id}"
 
 
-st.title("🧪 LLM Evaluation Harness")
-st.caption(f"Dataset **{DATASET_NAME}** · models served by Groq · traces & scores in Langfuse")
+# ---------- Header + section switcher ----------
+# A switcher instead of st.tabs: st.chat_input is only pinned to the bottom of
+# the screen when it sits directly on the page, not inside a tab.
+st.title("LLM Evaluation Harness")
+st.caption(f"Dataset: {DATASET_NAME}  ·  Models served by Groq  ·  Traces and scores in Langfuse")
 
-tab_chat, tab_run, tab_compare = st.tabs(["💬 Chat", "🧪 Run harness", "📊 Compare runs"])
+section = st.segmented_control(
+    "Section", ["Chat", "Run harness", "Compare runs"],
+    default="Chat", label_visibility="collapsed", key="section",
+) or "Chat"
+st.divider()
 
 
-# ---------- Tab 1: Chat ----------
-with tab_chat:
+# ---------- Chat ----------
+def chat_section():
     chat_model = st.selectbox("Model", MODELS, key="chat_model")
     st.caption("Each message is answered on its own (no memory of earlier messages), "
-               "exactly how the harness tests the app.")
+               "the same way the harness tests the app.")
 
     if "messages" not in st.session_state:
         st.session_state.messages = []
     for m in st.session_state.messages:
-        with st.chat_message(m["role"]):
+        with st.chat_message(m["role"], avatar=m.get("avatar")):
             st.markdown(m["content"])
-
-    if question := st.chat_input("Ask the model something…"):
-        st.session_state.messages.append({"role": "user", "content": question})
-        with st.chat_message("user"):
-            st.markdown(question)
-        with st.chat_message("assistant"):
-            with st.spinner("Thinking…"):
-                answer = answer_question(question, model=chat_model)
-            st.markdown(answer)
-            st.caption(f"_{chat_model}_")
-        st.session_state.messages.append({"role": "assistant", "content": answer})
-        langfuse.flush()
+            if m.get("model"):
+                st.caption(m["model"])
 
     if st.session_state.messages and st.button("Clear chat"):
         st.session_state.messages = []
         st.rerun()
 
-
-# ---------- Tab 2: Run the harness ----------
-with tab_run:
-    run_model = st.selectbox("Model to test", MODELS, key="run_model")
-    st.write("Runs all dataset questions on this model, then grades every answer with "
-             "**contains_answer** (rule) and **llm_judge** (gpt-oss-120b).")
-
-    if st.button("▶ Run harness", type="primary"):
-        run_name = f"{run_model.split('/')[-1]}-ui-{dt.datetime.now():%m%d-%H%M%S}"
-        dataset = langfuse.get_dataset(DATASET_NAME)
-
-        with st.spinner(f"Running {len(dataset.items)} questions on {run_model}… (~30 s)"):
-            result = dataset.run_experiment(
-                name=EXPERIMENT_NAME,
-                run_name=run_name,
-                description=f"Model: {run_model} (from web UI)",
-                task=lambda *, item, **kw: answer_question(item.input["question"], model=run_model),
-                evaluators=[contains_answer, llm_judge],
-                run_evaluators=[average_scores],
-                max_concurrency=3,
-                metadata={"model": run_model},
-            )
+    # Called at page level (not inside a container), so Streamlit pins it to the bottom.
+    if question := st.chat_input("Ask the model something"):
+        st.session_state.messages.append(
+            {"role": "user", "content": question, "avatar": ":material/person:"})
+        with st.chat_message("user", avatar=":material/person:"):
+            st.markdown(question)
+        with st.chat_message("assistant", avatar=":material/chat:"):
+            with st.spinner("Generating answer"):
+                answer = answer_question(question, model=chat_model)
+            st.markdown(answer)
+            st.caption(chat_model)
+        st.session_state.messages.append({"role": "assistant", "content": answer,
+                                          "avatar": ":material/chat:", "model": chat_model})
         langfuse.flush()
 
-        st.success(f"Run **{run_name}** finished")
-        summary = {e.name: e for e in result.run_evaluations}
-        c1, c2 = st.columns(2)
-        for col, key, label in [(c1, "llm_judge_avg", "LLM judge"),
-                                (c2, "contains_answer_avg", "Rule (contains)")]:
-            if key in summary:
-                col.metric(label, f"{summary[key].value:.0%}", summary[key].comment, delta_color="off")
 
-        rows = []
-        for r in result.item_results:
-            scores = {e.name: e for e in r.evaluations}
-            judge = scores.get("llm_judge")
-            rule = scores.get("contains_answer")
-            rows.append({
-                "Question": r.item.input["question"],
-                "Expected": r.item.expected_output["answer"],
-                "Answer": r.output,
-                "Judge": "✅" if judge and judge.value == 1 else "❌",
-                "Rule": "✅" if rule and rule.value == 1 else "❌",
-                "Judge reason": judge.comment if judge else "",
-            })
-        st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
-        if result.experiment_url:
-            st.link_button("Open this run in Langfuse", result.experiment_url)
+# ---------- Run the harness ----------
+def run_section():
+    run_model = st.selectbox("Model to test", MODELS, key="run_model")
+    st.write("Runs every dataset question on this model, then grades each answer with "
+             "**contains_answer** (rule) and **llm_judge** (gpt-oss-120b).")
+
+    if not st.button("Run harness", type="primary"):
+        return
+
+    run_name = f"{run_model.split('/')[-1]}-ui-{dt.datetime.now():%m%d-%H%M%S}"
+    dataset = langfuse.get_dataset(DATASET_NAME)
+
+    with st.spinner(f"Running {len(dataset.items)} questions on {run_model} (about 30 seconds)"):
+        result = dataset.run_experiment(
+            name=EXPERIMENT_NAME,
+            run_name=run_name,
+            description=f"Model: {run_model} (from web UI)",
+            task=lambda *, item, **kw: answer_question(item.input["question"], model=run_model),
+            evaluators=[contains_answer, llm_judge],
+            run_evaluators=[average_scores],
+            max_concurrency=3,
+            metadata={"model": run_model},
+        )
+    langfuse.flush()
+
+    st.success(f"Run {run_name} finished")
+    summary = {e.name: e for e in result.run_evaluations}
+    c1, c2 = st.columns(2)
+    for col, key, label in [(c1, "llm_judge_avg", "LLM judge"),
+                            (c2, "contains_answer_avg", "Rule (contains)")]:
+        if key in summary:
+            col.metric(label, f"{summary[key].value:.0%}", summary[key].comment, delta_color="off")
+
+    rows = []
+    for r in result.item_results:
+        scores = {e.name: e for e in r.evaluations}
+        judge = scores.get("llm_judge")
+        rule = scores.get("contains_answer")
+        rows.append({
+            "Question": r.item.input["question"],
+            "Expected": r.item.expected_output["answer"],
+            "Answer": r.output,
+            "Judge": "Pass" if judge and judge.value == 1 else "Fail",
+            "Rule": "Pass" if rule and rule.value == 1 else "Fail",
+            "Judge reason": judge.comment if judge else "",
+        })
+    st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+    if result.experiment_url:
+        st.link_button("Open this run in Langfuse", result.experiment_url)
 
 
-# ---------- Tab 3: Compare runs ----------
-with tab_compare:
-    st.write("Every run of the harness, newest first. The run averages are what you compare.")
-    if st.button("🔄 Refresh"):
+# ---------- Compare runs ----------
+def compare_section():
+    st.write("Every graded run of the harness, newest first. The run averages are what you compare.")
+    if st.button("Refresh"):
         st.rerun()
 
     since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=90)
@@ -162,15 +176,17 @@ with tab_compare:
             "Langfuse": f"{base}/experiments/results?baseline={run.id}",
         })
 
-    if rows:
-        df = pd.DataFrame(rows)
-        st.dataframe(
-            df, width="stretch", hide_index=True,
-            column_config={
-                "LLM judge": st.column_config.ProgressColumn(format="percent", min_value=0, max_value=1),
-                "Rule (contains)": st.column_config.ProgressColumn(format="percent", min_value=0, max_value=1),
-                "Langfuse": st.column_config.LinkColumn(display_text="open ↗"),
-            },
-        )
-    else:
-        st.info("No graded runs yet. Run the harness in the 🧪 tab first.")
+    if not rows:
+        st.info("No graded runs yet. Run the harness first.")
+        return
+    st.dataframe(
+        pd.DataFrame(rows), width="stretch", hide_index=True,
+        column_config={
+            "LLM judge": st.column_config.ProgressColumn(format="percent", min_value=0, max_value=1),
+            "Rule (contains)": st.column_config.ProgressColumn(format="percent", min_value=0, max_value=1),
+            "Langfuse": st.column_config.LinkColumn(display_text="Open"),
+        },
+    )
+
+
+{"Chat": chat_section, "Run harness": run_section, "Compare runs": compare_section}[section]()
